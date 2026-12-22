@@ -1,0 +1,4 @@
+# Qualificador VEGS — sem dependencias externas.
+# O app.py usa so a biblioteca padrao do Python 3.10+.
+# Nao precisa instalar nada: basta rodar `python3 app.py`.
+# (Arquivo mantido porque hospedagens como a Render pedem um requirements.txt.)
