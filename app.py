@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Qualificador VEGS — robo proprio de WhatsApp (Meta Cloud API, SEM GPT Maker)
+Qualificador VEGS — robo proprio de WhatsApp e Instagram (Meta, SEM GPT Maker)
 ================================================================================
 Uso INTERNO da VEGS Solution: qualifica quem vem do anuncio do Instagram
 (Reel "site demora 13 segundos") antes de chegar no WhatsApp comercial.
+No WhatsApp atende pelo numero proprio da Meta; no Instagram responde as
+DMs do @vegssolution com o mesmo fluxo de 3 perguntas.
 
 Como funciona:
   1. O lead clica no anuncio e cai neste numero (WhatsApp oficial da Meta).
@@ -78,6 +80,15 @@ CFG = {
     "APP_SECRET": os.environ.get("APP_SECRET", ""),
     # Numero que recebe o resumo do lead qualificado: WhatsApp comercial VEGS.
     "VICTOR_WHATSAPP": os.environ.get("VICTOR_WHATSAPP", "5511939305252"),
+    # Instagram (DMs do @vegssolution): token da PAGINA ligada ao Instagram
+    # (System User, permanente) e ID da conta profissional do Instagram.
+    # Sem o token, o robo nao envia nada no Instagram (so registra o log).
+    # O envio usa POST /me/messages no graph.facebook.com — com token de
+    # Pagina, esse e o endpoint documentado pela Meta para a Instagram
+    # Messaging API (o /{ig-user-id}/messages pertence ao caminho com
+    # Instagram Login, no graph.instagram.com, com outro tipo de token).
+    "IG_PAGE_ACCESS_TOKEN": os.environ.get("IG_PAGE_ACCESS_TOKEN", ""),
+    "IG_USER_ID": os.environ.get("IG_USER_ID", "17841410092414937"),
     # Template de utilidade no Meta (opcional, recomendado p/ producao).
     "NOTIFY_TEMPLATE": os.environ.get("NOTIFY_TEMPLATE", ""),
     # Webhook do CRM (opcional): se preenchido, cada lead e enviado via POST.
@@ -96,6 +107,14 @@ CFG = {
     "GRAPH_VERSION": "v21.0",
 }
 
+# Versao do codigo — aparece no GET / para confirmar o deploy no Render.
+APP_VERSION = "2026-12-25-ig1"
+
+# Janela padrao de mensagens do Instagram: 24h a partir da mensagem do
+# usuario. Fora dela, o robo nao envia (so um humano pode responder,
+# com a tag HUMAN_AGENT, ate 7 dias — e isso nao e automatizavel).
+IG_WINDOW_MS = 24 * 3600 * 1000
+
 # Precos da tabela VEGS (nunca mudar no codigo sem o Victor confirmar).
 PRECO_INSTALACAO = "R$ 1.500"
 PRECO_MENSAL = "R$ 800"
@@ -105,6 +124,11 @@ PRECO_MENSAL = "R$ 800"
 # ---------------------------------------------------------------------------
 
 LOCK = threading.Lock()
+
+# IDs (mid) de mensagens do Instagram ja processadas — a Meta pode
+# reentregar um evento; sem isso o robo andaria o fluxo duas vezes.
+# So em memoria: zera quando o servidor reinicia.
+SEEN_MIDS = set()
 
 
 def log(msg):
@@ -149,11 +173,13 @@ def save_leads(leads):
     os.replace(tmp, path)
 
 
-def new_lead(phone):
+def new_lead(phone, channel="whatsapp"):
     return {
-        "phone": phone,
+        "phone": phone,         # WhatsApp: numero; Instagram: IGSID
+        "channel": channel,     # "whatsapp" | "instagram"
         "created_at": now_iso(),
         "updated_at": now_iso(),
+        "last_incoming_at": None,  # ISO da ultima mensagem recebida
         "segment": None,        # resposta livre da pergunta 1
         "has_site": None,       # True / False / None
         "volume": None,         # "0-10" / "10-30" / "30+"
@@ -197,6 +223,12 @@ MSG_QUALIFICADO = (
     "Fechado! Pelo que voce me contou, a gente consegue te ajudar. "
     "Ja passei seus dados pra equipe da VEGS e alguem vai te chamar "
     "aqui no WhatsApp ainda hoje. Valeu!"
+)
+# Mesma mensagem no Instagram: la o contato continua na DM, nao no WhatsApp.
+MSG_QUALIFICADO_IG = (
+    "Fechado! Pelo que voce me contou, a gente consegue te ajudar. "
+    "Ja passei seus dados pra equipe da VEGS e alguem vai te chamar "
+    "aqui no Instagram ainda hoje. Valeu!"
 )
 MSG_DISPENSADO_VOLUME = (
     "Entendi. Com esse volume de mensagens, o atendimento com IA ainda "
@@ -342,16 +374,23 @@ def decide(lead):
 
 
 def build_summary(lead, motivo="Lead qualificado"):
-    phone = lead["phone"]
+    contact = lead["phone"]
     site = {True: "Sim", False: "Nao"}.get(lead["has_site"], "nao informado")
+    if lead.get("channel") == "instagram":
+        # No Instagram nao ha telefone: o contato e a DM, pelo IGSID.
+        contato_linha = f"Instagram: {contact}"
+        origem = "Origem: Instagram DM (@vegssolution)"
+    else:
+        contato_linha = f"Telefone: +{contact}"
+        origem = "Origem: Instagram (Reel site lento)"
     return (
         f"{motivo} — VEGS\n"
-        f"Telefone: +{phone}\n"
+        f"{contato_linha}\n"
         f"Negocio: {lead['segment'] or 'nao informado'}\n"
         f"Tem site: {site}\n"
         f"Mensagens/dia: {lead['volume'] or 'nao informado'}\n"
         f"Perfil: {lead['profile'] or '-'}\n"
-        "Origem: Instagram (Reel site lento)"
+        f"{origem}"
     )
 
 
@@ -385,18 +424,35 @@ def out_buttons(to, text, buttons):
     return {"to": to, "text": text, "buttons": buttons}
 
 
-def process_incoming(phone, text):
-    """Recebe (telefone, texto) e devolve a lista de mensagens a enviar.
+def process_incoming(phone, text, channel="whatsapp", event_ts_ms=None):
+    """Recebe (contato, texto) e devolve a lista de mensagens a enviar.
+
+    channel: "whatsapp" (phone = numero) ou "instagram" (phone = IGSID).
+    As respostas para o lead carregam o canal, para o envio escolher a
+    API certa; o resumo para o Victor continua sendo WhatsApp.
+    event_ts_ms: timestamp (ms) da mensagem recebida — usado para
+    respeitar a janela de 24h do Instagram na hora de enviar.
 
     Nao envia nada sozinho: quem chama decide como entregar (webhook real
-    manda pela Cloud API; o simulador so imprime). O estado e gravado em
-    leads.json a cada mensagem.
+    manda pela Cloud API / Send API do Instagram; o simulador so imprime).
+    O estado e gravado em leads.json a cada mensagem.
     """
     text = (text or "").strip()
     t = norm(text)
+    # Chave do lead: WhatsApp mantem o numero puro (leads antigos nao
+    # mudam); Instagram usa "ig:<IGSID>" para nunca colidir com numero.
+    key = phone if channel == "whatsapp" else f"ig:{phone}"
     with LOCK:
         leads = load_leads()
-        lead = leads.get(phone) or new_lead(phone)
+        lead = leads.get(key) or new_lead(phone, channel)
+        lead["channel"] = channel
+        if event_ts_ms:
+            try:
+                lead["last_incoming_at"] = datetime.fromtimestamp(
+                    event_ts_ms / 1000, tz=timezone.utc
+                ).isoformat()
+            except (ValueError, OSError, OverflowError):
+                pass
         lead["history"].append({"at": now_iso(), "from": "lead", "text": text})
         lead["updated_at"] = now_iso()
 
@@ -409,8 +465,15 @@ def process_incoming(phone, text):
             replies.append(message)
 
         def finish():
+            # Marca o canal nas respostas para o lead (o resumo para o
+            # Victor nao leva marca: ele sempre vai por WhatsApp).
+            for message in replies:
+                if message["to"] == phone:
+                    message["channel"] = channel
+                    if channel == "instagram" and event_ts_ms:
+                        message["ig_event_ts_ms"] = event_ts_ms
             lead["updated_at"] = now_iso()
-            leads[phone] = lead
+            leads[key] = lead
             save_leads(leads)
             post_to_crm(lead)
             return replies
@@ -526,7 +589,12 @@ def process_incoming(phone, text):
             lead["profile"] = profile
             lead["state"] = "done"
             if status == "qualificado":
-                answer(out_text(phone, MSG_QUALIFICADO))
+                msg_fim = (
+                    MSG_QUALIFICADO_IG
+                    if channel == "instagram"
+                    else MSG_QUALIFICADO
+                )
+                answer(out_text(phone, msg_fim))
                 answer(out_text(
                     CFG["VICTOR_WHATSAPP"], build_summary(lead)
                 ))
@@ -572,13 +640,15 @@ def graph_post(payload):
 
 def send_outbound(message):
     """Envia uma mensagem devolvida por process_incoming()."""
+    if message.get("channel") == "instagram":
+        return send_instagram(message)
     to = message["to"]
     template = CFG["NOTIFY_TEMPLATE"]
     # Resumo para o Victor: usa template se configurado (funciona fora da
     # janela de 24h); senao tenta texto simples.
     if to == CFG["VICTOR_WHATSAPP"] and template:
         params = re.findall(
-            r"Telefone: \+(\S+)\nNegocio: (.*)\nTem site: (.*)\n"
+            r"(?:Telefone: \+|Instagram: )(\S+)\nNegocio: (.*)\nTem site: (.*)\n"
             r"Mensagens/dia: (.*)\nPerfil: (.*)",
             message["text"],
         )
@@ -623,7 +693,68 @@ def send_outbound(message):
 
 
 # ---------------------------------------------------------------------------
-# Webhook (Meta Cloud API)
+# Envio pela Instagram Send API (Meta — Instagram Messaging API)
+# ---------------------------------------------------------------------------
+
+def ig_graph_post(payload):
+    """POST no graph.facebook.com com o token da Pagina (Instagram)."""
+    token = CFG["IG_PAGE_ACCESS_TOKEN"]
+    if not token:
+        log("Sem IG_PAGE_ACCESS_TOKEN — mensagem do Instagram NAO enviada.")
+        return False
+    url = f"https://graph.facebook.com/{CFG['GRAPH_VERSION']}/me/messages"
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.load(resp)
+        log(f"Instagram enviado: id={body.get('message_id')}")
+        return True
+    except urllib.error.HTTPError as exc:
+        log(f"Erro da Meta no Instagram ({exc.code}): "
+            f"{exc.read().decode('utf-8', 'replace')}")
+        return False
+    except Exception as exc:  # noqa: BLE001
+        log(f"Erro ao enviar Instagram: {exc}")
+        return False
+
+
+def send_instagram(message):
+    """Envia uma mensagem do robo para um lead no Instagram (DM).
+
+    Respeita a janela de 24h do Instagram: se a mensagem que gerou a
+    resposta chegou ha mais de 24h, nao envia (a Meta rejeitaria).
+    Botoes viram quick replies (max. 13, titulo ate 20 caracteres).
+    """
+    to = message["to"]
+    event_ts = message.get("ig_event_ts_ms")
+    if event_ts:
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        if now_ms - int(event_ts) > IG_WINDOW_MS:
+            log(f"Instagram: fora da janela de 24h (IGSID {to}) — nao enviado.")
+            return False
+    payload = {
+        "recipient": {"id": to},
+        "messaging_type": "RESPONSE",
+        "message": {"text": message["text"]},
+    }
+    if "buttons" in message:
+        payload["message"]["quick_replies"] = [
+            {"content_type": "text", "title": title[:20], "payload": bid}
+            for bid, title in message["buttons"]
+        ]
+    return ig_graph_post(payload)
+
+
+# ---------------------------------------------------------------------------
+# Webhook (Meta Cloud API + Instagram Messaging API)
 # ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
@@ -651,7 +782,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(403, "Token de verificacao invalido.")
             return
-        self._send(200, "Qualificador VEGS no ar.")
+        self._send(
+            200,
+            f"Qualificador VEGS no ar. versao {APP_VERSION} "
+            "(whatsapp+instagram).",
+        )
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -676,6 +811,17 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self._send(400, "JSON invalido.")
             return
+        obj = body.get("object", "")
+        if obj == "whatsapp":
+            self._handle_whatsapp(body)
+        elif obj == "instagram":
+            self._handle_instagram(body)
+        else:
+            log(f"Webhook: objeto desconhecido ({obj!r}) — ignorado.")
+        self._send(200, "EVENT_RECEIVED")
+
+    def _handle_whatsapp(self, body):
+        """Eventos do WhatsApp Cloud API (object 'whatsapp')."""
         for entry in body.get("entry", []):
             for change in entry.get("changes", []):
                 value = change.get("value", {})
@@ -695,13 +841,71 @@ class Handler(BaseHTTPRequestHandler):
                     log(f"Recebido de +{sender}: {text[:120]}")
                     for outbound in process_incoming(sender, text):
                         send_outbound(outbound)
-        self._send(200, "EVENT_RECEIVED")
+
+    def _handle_instagram(self, body):
+        """Eventos de DM do Instagram (object 'instagram').
+
+        Formato da Meta (Instagram Messaging API, via webhook da Pagina):
+        entry[].messaging[] com sender.id (IGSID), recipient.id, timestamp
+        (ms) e message {mid, text, quick_reply: {payload}, is_echo}.
+        Postbacks de botoes de template chegam em "messaging_postbacks"
+        ou dentro de messaging[] com chave "postback".
+        """
+        for entry in body.get("entry", []):
+            entry_id = entry.get("id", "")
+            if entry_id and entry_id != CFG["IG_USER_ID"]:
+                log(f"Instagram: entry id diferente do IG_USER_ID ({entry_id}).")
+            events = list(entry.get("messaging", []) or [])
+            for pb in entry.get("messaging_postbacks", []) or []:
+                events.append(dict(pb, postback=pb.get("postback", {})))
+            for ev in events:
+                sender = (ev.get("sender") or {}).get("id", "")
+                if not sender or sender == CFG["IG_USER_ID"]:
+                    continue
+                ts_ms = ev.get("timestamp")
+                text = None
+                mid = None
+                msg = ev.get("message") or {}
+                if msg:
+                    if msg.get("is_echo"):
+                        continue  # mensagem enviada por nos mesmos
+                    mid = msg.get("mid")
+                    qr = msg.get("quick_reply") or {}
+                    if qr.get("payload"):
+                        text = BUTTON_TEXT.get(qr["payload"], "")
+                    elif "text" in msg:
+                        text = msg.get("text", "")
+                elif ev.get("postback"):
+                    pb = ev["postback"]
+                    text = BUTTON_TEXT.get(pb.get("payload", ""), "")
+                if mid:
+                    with LOCK:
+                        if mid in SEEN_MIDS:
+                            continue  # reentrega da Meta: nao processar 2x
+                        SEEN_MIDS.add(mid)
+                        if len(SEEN_MIDS) > 2000:
+                            SEEN_MIDS.clear()
+                if text is None:
+                    # Anexo, sticker, reacao etc.: o robo so atende texto.
+                    send_outbound({
+                        "to": sender,
+                        "text": MSG_SO_TEXTO,
+                        "channel": "instagram",
+                        "ig_event_ts_ms": ts_ms,
+                    })
+                    continue
+                log(f"Recebido no Instagram (IGSID {sender}): {text[:120]}")
+                for outbound in process_incoming(
+                    sender, text, channel="instagram", event_ts_ms=ts_ms
+                ):
+                    send_outbound(outbound)
 
 
 def main():
     port = CFG["PORT"]
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     log(f"Qualificador VEGS no ar na porta {port} (GET / para saude).")
+    log(f"Versao {APP_VERSION} (whatsapp+instagram).")
     log("Leads em: " + CFG["LEADS_FILE"])
     try:
         server.serve_forever()

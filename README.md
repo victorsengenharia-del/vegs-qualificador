@@ -1,10 +1,11 @@
-# Qualificador VEGS — robô próprio de WhatsApp
+# Qualificador VEGS — robô próprio de WhatsApp e Instagram
 
 Robô qualificador da VEGS Solution, **só para uso interno**, no funil do
-Instagram. Ele recebe quem clica no anúncio, faz 3 perguntas e só passa
-adiante quem tem perfil. Não usa GPT Maker. O que a VEGS vende aos
-clientes continua sendo o GPT Maker — este robô não é produto, não tem
-multi-cliente nem painel de revenda.
+Instagram. Ele recebe quem clica no anúncio (WhatsApp) ou quem chama na
+DM do @vegssolution (Instagram), faz 3 perguntas e só passa adiante quem
+tem perfil. Não usa GPT Maker. O que a VEGS vende aos clientes continua
+sendo o GPT Maker — este robô não é produto, não tem multi-cliente nem
+painel de revenda.
 
 Base: o plano da IA própria de 16/12/2026
 (`../proactivity/ia-propria-plano-demo-permanente.md`).
@@ -13,16 +14,24 @@ Base: o plano da IA própria de 16/12/2026
 
 ```
 Instagram (Reel "site lento")
-      │ clique no anúncio
-      ▼
-Robô qualificador (WhatsApp oficial da Meta)  ← este kit
-  1. Qual é o seu negócio?
-  2. Você já tem site? (Sim / Não)
+      │ clique no anúncio                    │ DM no @vegssolution
+      ▼                                     ▼
+Robô qualificador (WhatsApp oficial)   Robô qualificador (DM do Instagram)
+  1. Qual é o seu negócio?               (mesmas 3 perguntas)
+  2. Você já tem site? (Sim / Não)       botões viram respostas rápidas
   3. Quantas mensagens por dia no WhatsApp? (0-10 / 10-30 / +30)
       │ só quem tem perfil
       ▼
 Resumo no WhatsApp comercial (11) 93930-5252 → Victor / Sofia atendem
+(lead do Instagram: o resumo traz "Instagram: <IGSID>" e o Victor
+responde na DM do @vegssolution — o robô não tem o telefone dele)
 ```
+
+No Instagram vale a **janela de 24h**: o robô só responde quem mandou
+mensagem nas últimas 24h (a janela reabre a cada mensagem nova). Fora
+dela, o robô não envia nada — só uma pessoa pode responder, em até 7
+dias. Não há cobrança por mensagem no Instagram (a Meta não publica
+preço por mensagem na API de mensagens do Instagram).
 
 Regra de qualificação (detalhes em `roteiro-qualificador.md`):
 - **10-30 ou mais de 30 mensagens/dia** → qualificado (atendimento + site).
@@ -98,7 +107,7 @@ Teste local antes:
 
 ```bash
 python3 app.py
-# abre http://127.0.0.1:5000/ → "Qualificador VEGS no ar."
+# abre http://127.0.0.1:5000/ → "Qualificador VEGS no ar. versao ... (whatsapp+instagram)."
 ```
 
 ### 6. Cadastrar o webhook na Meta — [VICTOR]
@@ -111,6 +120,36 @@ No painel do WhatsApp, em **Configuração do webhook**:
 
 A Meta vai chamar a URL com o `hub.challenge` — o servidor responde
 sozinho. Se der erro, veja "Problemas comuns" abaixo.
+
+### 6b. Ligar o Instagram — [VICTOR]
+
+O robô só responde as DMs depois destes passos no painel da Meta:
+
+1. **Instagram ligado à Página:** no app da Meta, o @vegssolution tem
+   que estar conectado à Página "VEGS Solution Sites e IA" (a conta já
+   é profissional/comercial).
+2. **Token da Página:** no mesmo usuário de sistema do passo 3, inclua
+   as permissões `instagram_basic`, `instagram_manage_messages` e
+   `pages_manage_metadata` e gere o token permanente — é ele que vai em
+   `IG_PAGE_ACCESS_TOKEN` no `.env` (nunca o temporário do painel).
+3. **Webhook do Instagram:** no produto **Webhooks** do app, assine o
+   objeto **`instagram`** com os campos **`messages`** e
+   **`messaging_postbacks`**, na mesma URL `https://SEU-SERVIDOR/webhook`
+   (o mesmo endereço do WhatsApp — o servidor separa pelo campo
+   `object`: `whatsapp` ou `instagram`).
+4. **Modo do app:** enquanto o app estiver em **modo de
+   desenvolvimento**, a API de mensagens só responde a contas do
+   Instagram adicionadas como testadoras. Para responder a qualquer
+   pessoa que chamar na DM, o app precisa passar pela **Revisão do
+   aplicativo** (`instagram_manage_messages` com acesso avançado) e a
+   empresa pela **verificação de empresa**. Sem isso, o teste real só
+   funciona com o Victor (admin) ou com testadores.
+
+Depois de ligar, o fluxo é o mesmo do WhatsApp: o robô faz as 3
+perguntas na DM e o resumo do qualificado chega no WhatsApp comercial.
+A única diferença é que os botões chegam como respostas rápidas e o
+resumo traz o IGSID (o robô não tem o telefone de quem chamou no
+Instagram — o Victor responde na DM do @vegssolution).
 
 ### 7. Template do resumo (recomendado) — [VICTOR]
 
@@ -152,6 +191,9 @@ de ligar o anúncio no robô.
 - [ ] Preencher o `.env` (passo 4)
 - [ ] Hospedagem do servidor (passo 5)
 - [ ] Cadastrar o webhook (passo 6)
+- [ ] Ligar o Instagram: conta ligada à Página, token da Página com
+      `instagram_manage_messages`, webhook do objeto `instagram` e, para
+      atender qualquer pessoa, revisão do aplicativo (passo 6b)
 - [ ] Criar e aprovar o template `resumo_lead` (passo 7)
 - [ ] Apontar o próximo impulso para o número do robô (passo 8)
 
@@ -165,6 +207,7 @@ mensagens, a gravação dos leads e o repasse — tudo testado (ver
 |---|---|
 | WhatsApp oficial — mensagem de utilidade | **R$ 0,035** por mensagem |
 | WhatsApp oficial — 1.000 mensagens/mês | **grátis** por número |
+| Instagram — mensagens pela API | **sem cobrança por mensagem** (a Meta não publica preço por mensagem na API de mensagens do Instagram) |
 | IA por uso (só quando a regra não resolve) | centavos por conversa; sem chave, custo zero |
 | Hospedagem (Render/Railway, plano free) | **R$ 0** para começar |
 | GPT Maker | **não usa** — é o custo que este robô evita |
@@ -187,6 +230,14 @@ divida pelo gasto — não chute preço antes de medir.
 - **"Assinatura inválida" no log:** o `APP_SECRET` do `.env` está
   diferente do app. Corrija ou apague o campo para desativar a
   verificação.
+- **DM do Instagram não chega no robô:** confira se o @vegssolution
+  está ligado à Página, se o webhook do objeto `instagram` está
+  assinado com `messages` e `messaging_postbacks`, e se o app não está
+  em modo de desenvolvimento sem o remetente como testador (passo 6b).
+- **Robô não responde na DM:** confira o `IG_PAGE_ACCESS_TOKEN`
+  (tem que ser o permanente, com `instagram_manage_messages`) e veja
+  no log se aparece "fora da janela de 24h" — nesse caso, só uma
+  pessoa pode responder, na DM, em até 7 dias.
 
 ## Próximos passos (opcional, depois que estiver no ar)
 
